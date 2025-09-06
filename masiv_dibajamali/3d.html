@@ -1,0 +1,314 @@
+<!doctype html>
+<!--
+  MASIV 3D viewer
+  - Minimal three.js scene that fetches /api/buildings (GeoJSON) from your backend
+  - Converts lon/lat (CRS84) polygons into planar shapes using Spherical Mercator
+  - Extrudes each footprint to a 3D mesh and fits the camera to the result
+  
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MASIV 3D</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    /* Full-bleed canvas, dark UI, small utility styles */
+    html, body { height: 100%; margin: 0; background: #0b0b0b; color: #eaeaea; }
+    #scene { position: absolute; inset: 0; }
+    #hud {
+      position: absolute; left: 10px; top: 10px; z-index: 10;
+      display: flex; gap: 8px; align-items: center;
+      background: rgba(0,0,0,0.55); padding: 8px 10px; border-radius: 10px;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.5); backdrop-filter: blur(4px);
+      font: 13px/1.3 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    #status { margin-left: 6px; opacity: 0.85; }
+    #backend { width: 220px; background:#111; color:#eee; border:1px solid #333; border-radius:8px; padding:6px 8px; }
+    #useBtn { background:#1f2937; color:#e5e7eb; border:1px solid #374151; padding:6px 10px; border-radius:8px; cursor:pointer; }
+    #toast { position: absolute; right: 14px; top: 14px; background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 10px; font-size:12px; }
+    a { color: #93c5fd; text-decoration: none; }
+    .small { font-size: 12px; opacity: .85; }
+  </style>
+  <!-- three.js (UMD globals) + OrbitControls; version pinned for stability -->
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three@0.160.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+  <!-- The renderer's canvas mounts here -->
+  <div id="scene"></div>
+
+  <!-- Simple HUD with backend selector and status label -->
+  <div id="hud">
+    <strong>MASIV 3D</strong> — <span class="small">orbit with mouse, scroll to zoom</span>
+    <input id="backend" placeholder="http://localhost:5001"/>
+    <button id="useBtn">Use</button>
+    <span id="status">Idle…</span>
+  </div>
+
+  <!-- Lightweight "toast" corner message -->
+  <div id="toast" class="small">Ready.</div>
+
+<script>
+(function(){
+  // --- DOM refs --------------------------------------------------------------
+  const el = {
+    scene: document.getElementById('scene'),
+    backend: document.getElementById('backend'),
+    useBtn: document.getElementById('useBtn'),
+    status: document.getElementById('status'),
+    toast: document.getElementById('toast'),
+  };
+
+  // Small helper to show a transient message
+  function toast(msg){ el.toast.textContent = msg; }
+
+  // Parse location.hash into an object (so index.html can pass bbox + backend)
+  function parseHash(){
+    const h = (location.hash || '').replace(/^#/, '');
+    const out = {};
+    h.split('&').forEach(kv => {
+      const i = kv.indexOf('=');
+      if (i > -1) out[decodeURIComponent(kv.slice(0,i))] = decodeURIComponent(kv.slice(i+1));
+    });
+    return out;
+  }
+
+  // Update the inline status text
+  function setStatus(msg){ el.status.textContent = msg; }
+
+  // Initialize backend field from hash or default
+  const params = parseHash();
+  const BACKEND_DEFAULT = 'http://localhost:5001';
+  el.backend.value = params.backend ? params.backend : BACKEND_DEFAULT;
+  let backend = el.backend.value;
+
+  // Persist chosen backend in the URL hash and reload data
+  el.useBtn.onclick = () => {
+    backend = el.backend.value.trim() || BACKEND_DEFAULT;
+    // keep any bbox args already in the hash
+    const p = parseHash();
+    p.backend = backend;
+    const h = Object.keys(p).map(k => k + '=' + encodeURIComponent(p[k])).join('&');
+    location.hash = h;
+    load(); // re-fetch buildings
+  };
+
+  // --- three.js scene --------------------------------------------------------
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x0b0b0b, 1);
+  el.scene.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0x0b0b0b, 1000, 8000);
+
+  // Perspective camera; Z is "up" after we rotate extrusions
+  const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 50000);
+  camera.position.set(0, -800, 600);
+
+  // Smooth orbit controls
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.target.set(0, 0, 80);
+
+  // Lights: ambient for fill + directional as a sun
+  const amb = new THREE.AmbientLight(0xffffff, 0.7);
+  scene.add(amb);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.75);
+  dir.position.set(-1000, -1200, 1800);
+  scene.add(dir);
+
+  // Subtle ground grid (visual reference)
+  const grid = new THREE.GridHelper(4000, 40, 0x334155, 0x1f2937);
+  grid.position.z = 0;
+  scene.add(grid);
+
+  // Parent container for all extruded meshes
+  const buildingsGroup = new THREE.Group();
+  scene.add(buildingsGroup);
+
+  // Handle window resizes
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // --- Geo helpers (Spherical Mercator) -------------------------------------
+  function degToRad(d){ return d * Math.PI / 180; }
+  const R = 6378137; // Earth radius in meters
+  function lonToX(lon){ return R * degToRad(lon); }
+  function latToY(lat){ return R * Math.log(Math.tan(Math.PI/4 + degToRad(lat)/2)); }
+
+  // Convert lat/lon to local XY relative to a projected origin
+  function geoToXY(lat, lon, origin){
+    return new THREE.Vector2(lonToX(lon) - origin.x, latToY(lat) - origin.y);
+  }
+
+  // Turn a GeoJSON feature (Polygon/MultiPolygon) into one or more meshes
+  function featureToMeshes(feature, origin){
+    const props = feature.properties || {};
+
+    // Height guess: use explicit meters if present, otherwise fall back
+    const height =
+      (Number(props.heightm) || Number(props.height_m) || Number(props.height)) ||
+      (props.levels ? Number(props.levels) * 3.5 : 0) || 35; // default ~10 floors
+
+    // Build a THREE.Shape from an array of rings ([ [lon,lat], ... ])
+    function polygonToShape(rings){
+      if (!rings) return new THREE.Shape();
+      const shape = new THREE.Shape();
+      rings.forEach((ring, idx) => {
+        if (!ring || ring.length < 3) return; // skip invalid rings
+        const path = [];
+        for (let i=0;i<ring.length;i++){
+          const lon = ring[i][0], lat = ring[i][1];
+          const p = geoToXY(lat, lon, origin);
+          path.push(new THREE.Vector2(p.x, p.y));
+        }
+        // Explicitly close the path if the source ring isn't closed
+        if (path.length && (path[0].distanceTo(path[path.length-1]) > 0)) path.push(path[0].clone());
+        if (idx === 0){
+          shape.moveTo(path[0].x, path[0].y);
+          for (let i=1;i<path.length;i++) shape.lineTo(path[i].x, path[i].y);
+        } else {
+          // Subsequent rings are holes
+          const hole = new THREE.Path();
+          hole.moveTo(path[0].x, path[0].y);
+          for (let i=1;i<path.length;i++) hole.lineTo(path[i].x, path[i].y);
+          shape.holes.push(hole);
+        }
+      });
+      return shape;
+    }
+
+    // Single material for now; swap color here if you want a different theme
+    const mat = new THREE.MeshLambertMaterial({ color: 0x4a90e2 });
+    const meshes = [];
+
+    // Polygon -> one extrusion
+    if (feature.geometry && feature.geometry.type === 'Polygon'){
+      const rings = feature.geometry.coordinates;
+      const shape = polygonToShape(rings);
+      const geom = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false, steps: 1 });
+      geom.rotateX(Math.PI); // switch to Z-up
+      geom.translate(0, 0, 0);
+      const mesh = new THREE.Mesh(geom, mat);
+      meshes.push(mesh);
+
+    // MultiPolygon -> extrusion per polygon
+    } else if (feature.geometry && feature.geometry.type === 'MultiPolygon'){
+      const polys = feature.geometry.coordinates;
+      for (const rings of polys){
+        const shape = polygonToShape(rings);
+        const geom = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false, steps: 1 });
+        geom.rotateX(Math.PI);
+        const mesh = new THREE.Mesh(geom, mat);
+        meshes.push(mesh);
+      }
+    }
+    return meshes;
+  }
+
+  // Move camera to frame the combined bounding box of all meshes
+  function fitCameraToBox(box){
+    const size = new THREE.Vector3();
+    box.getSize(size);
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    const maxSize = Math.max(size.x, size.y, size.z);
+    const fitHeightDistance = maxSize / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+    const fitWidthDistance = fitHeightDistance / camera.aspect;
+    const distance = 1.25 * Math.max(fitHeightDistance, fitWidthDistance);
+
+    camera.position.set(center.x - distance, center.y - distance, center.z + distance * 0.85);
+    controls.target.copy(center);
+    controls.update();
+  }
+
+  // Fetch buildings for current bbox from backend and build meshes
+  async function load(){
+    const p = parseHash();
+    backend = p.backend ? p.backend : backend;
+    el.backend.value = backend;
+
+    // BBox defaults (Calgary downtown-ish); overridden by #north=&south=&west=&east=
+    const north = Number(p.north) || 51.0500;
+    const south = Number(p.south) || 51.0440;
+    const west  = Number(p.west)  || -114.0785;
+    const east  = Number(p.east)  || -114.0610;
+
+    // Projected origin helps keep coordinates near (0,0)
+    const centerLat = (north + south) / 2;
+    const centerLon = (west + east) / 2;
+    const origin = new THREE.Vector2(lonToX(centerLon), latToY(centerLat));
+
+    // Compose request to /api/buildings
+    const url = new URL(backend.replace(/\/$/, '') + '/api/buildings');
+    url.searchParams.set('north', north);
+    url.searchParams.set('south', south);
+    url.searchParams.set('west',  west);
+    url.searchParams.set('east',  east);
+
+    setStatus('Loading…');
+    toast('Fetching ' + url.toString());
+
+    let data;
+    try{
+      const r = await fetch(url);
+      if (!r.ok){
+        const txt = await r.text();
+        throw new Error('HTTP ' + r.status + ': ' + txt.slice(0, 160));
+      }
+      data = await r.json();
+    }catch(err){
+      setStatus('Load failed');
+      toast('Error: ' + err.message);
+      console.error(err);
+      return;
+    }
+
+    // Start fresh
+    while (buildingsGroup.children.length) buildingsGroup.remove(buildingsGroup.children[0]);
+
+    const feats = (data && data.features) ? data.features : [];
+    if (!feats.length){
+      setStatus('Loaded 0 buildings.');
+      toast('No buildings in bbox.');
+      return;
+    }
+
+    // Build meshes and track a combined bbox for framing
+    const overallBox = new THREE.Box3();
+    let count = 0;
+    for (const f of feats){
+      const meshes = featureToMeshes(f, origin);
+      for (const m of meshes){
+        buildingsGroup.add(m);
+        overallBox.expandByObject(m);
+        count++;
+      }
+    }
+
+    fitCameraToBox(overallBox);
+    setStatus('Loaded ' + count + ' buildings.');
+    toast('Done.');
+  }
+
+  // Re-load data when URL hash changes (e.g., user changes bbox/backend)
+  window.addEventListener('hashchange', load);
+  load();
+
+  // Animation loop
+  function animate(){
+    requestAnimationFrame(animate);
+    controls.update();
+    renderer.render(scene, camera);
+  }
+  animate();
+})();
+</script>
+</body>
+</html>

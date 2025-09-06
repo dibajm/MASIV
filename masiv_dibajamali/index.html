@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MASIV Map — Local</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Leaflet assets (no build step needed) -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    /* Layout: fixed left panel + full‑height map */
+    :root { --panel-w: 300px; }
+    html, body { height: 100%; margin: 0; }
+    #app { display: grid; grid-template-columns: var(--panel-w) 1fr; height: 100%; }
+    #panel { padding: 12px; border-right: 1px solid #ddd; font: 14px/1.3 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #map { position: relative; }
+    #mapEl { height: 100%; width: 100%; }
+
+    /* Simple visual helpers */
+    .muted { opacity: 0.15 !important; }
+    textarea { width: 100%; min-height: 90px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    button { cursor: pointer; }
+    #status { margin: 6px 0 10px; color: #666; font-size: 12px; }
+    .row { margin: 10px 0; }
+    .hstack { display: flex; gap: 6px; align-items: center; }
+    .ghost { background:#f5f5f5; border:1px solid #e5e5e5; padding:6px 8px; border-radius:6px; }
+    .small { font-size: 12px; color: #666; }
+    #selected { width: 100%; height: 200px; }
+    .tag { display:inline-block; padding:2px 6px; border-radius:4px; background:#eef; margin-left:6px; font-size:12px; }
+    #backendBox { display:flex; gap:6px; align-items:center; }
+    #backendInput { width: 100%; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <!-- Left control panel -->
+  <aside id="panel">
+    <h3>MASIV Map <span class="tag">Local</span></h3>
+
+    <!-- Backend switcher: points the UI at your FastAPI instance -->
+    <div class="row" id="backendBox">
+      <span class="small">Backend:</span>
+      <input id="backendInput" class="ghost" value="http://localhost:5001"/>
+      <button id="btnSetBackend" class="ghost">Use</button>
+    </div>
+    <div class="small">Using: <code id="backendUrl">http://localhost:5001</code></div>
+
+    <!-- Layer toggles -->
+    <div class="row">
+      <strong>Layers</strong><br/>
+      <label><input type="checkbox" id="chkBuildings" checked> Buildings</label><br/>
+      <label><input type="checkbox" id="chkZoning"> Zoning</label><br/>
+      <label><input type="checkbox" id="chkAssess"> Assessments</label>
+    </div>
+
+    <!-- General actions -->
+    <div class="hstack">
+      <button id="btnReload">Reload</button>
+      <button id="btnClear" class="ghost">Clear</button>
+      <button id="btnOpen3D" class="ghost">Open 3D View</button>
+    </div>
+
+    <div id="status" class="small">Loaded.</div>
+
+    <!-- Natural‑language filter area -->
+    <div class="row">
+      <strong>Free-text filter</strong>
+      <div class="small">Examples: <code>height &gt; 120 ft</code>, <code>under 40m</code></div>
+      <textarea id="txtLLM" placeholder="e.g., height > 100 ft"></textarea>
+      <div class="hstack">
+        <button id="btnApply">Apply</button>
+        <button id="btnReset" class="ghost">Reset</button>
+      </div>
+      <div class="small">Requires backend route <code>/api/llm_filter</code>. Dims non-matches.</div>
+    </div>
+
+    <!-- Project save/load -->
+    <div class="row">
+      <strong>Project</strong>
+      <div class="hstack">
+        <input id="projName" class="ghost" placeholder="Project name" style="flex:1"/>
+        <button id="btnSave">Save</button>
+        <button id="btnLoad" class="ghost">Load…</button>
+      </div>
+      <div id="loadList" class="small"></div>
+    </div>
+
+    <!-- Feature details -->
+    <div class="row">
+      <strong>Selected feature</strong>
+      <textarea id="selected" readonly></textarea>
+      <div class="small">Tip: pan/zoom the map — data reloads for current view.</div>
+    </div>
+  </aside>
+
+  <!-- Map area -->
+  <section id="map">
+    <div id="mapEl"></div>
+  </section>
+</div>
+
+<script>
+// --- Small helpers -----------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const backend = () => $('backendUrl').textContent.trim();
+
+// Allow switching the backend URL without reloading the page
+$('btnSetBackend').onclick = () => {
+  $('backendUrl').textContent = $('backendInput').value.trim();
+  reload();
+};
+
+// Base map: Leaflet + OSM tiles, centered on downtown Calgary
+const map = L.map('mapEl').setView([51.0469, -114.0719], 16);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 20,
+  attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+// Simple in-memory state for layers + last filter
+const st = {
+  layers: { buildings: null, zoning: null, assess: null },
+  allBuildingLayers: [],
+  lastLLM: null
+};
+
+function setStatus(msg) { $('status').textContent = msg; }
+
+// Get the current map bounds as numeric bbox
+function currentBbox() {
+  const b = map.getBounds();
+  return { north: b.getNorth(), south: b.getSouth(), west: b.getWest(), east: b.getEast() };
+}
+
+// Remove all feature layers (used by reload/clear)
+function clearLayers() {
+  for (const k of Object.keys(st.layers)) {
+    if (st.layers[k]) {
+      st.layers[k].clearLayers();
+      map.removeLayer(st.layers[k]);
+      st.layers[k] = null;
+    }
+  }
+  st.allBuildingLayers = [];
+}
+
+// Create a layer container on first use; style varies by layer name
+function ensureLayer(name) {
+  if (!st.layers[name]) {
+    st.layers[name] = L.geoJSON([], {
+      style: (feat) => {
+        if (name === 'buildings') return { color: '#2b6cb0', weight: 1, fillColor: '#4a90e2', fillOpacity: 0.6 };
+        if (name === 'zoning')    return { color: '#2f855a', weight: 2, fill: false, dashArray: '4,3' };
+        if (name === 'assess')    return { color: '#805ad5', weight: 2, fill: false };
+        return {};
+      },
+      onEachFeature: (feature, layer) => {
+        layer.on('click', () => { $('selected').value = JSON.stringify(feature, null, 2); });
+        if (name === 'buildings') st.allBuildingLayers.push(layer);
+      }
+    }).addTo(map);
+  }
+  return st.layers[name];
+}
+
+// ---- Loading data from the backend -----------------------------------------
+async function fetchLayer(name) {
+  const bbox = currentBbox();
+  const url = new URL(`${backend()}/api/${name === 'assess' ? 'assessments' : name}`);
+  Object.entries(bbox).forEach(([k,v]) => url.searchParams.set(k, v));
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function reload() {
+  setStatus('Loading…');
+  clearLayers();
+  const promises = [];
+  if ($('chkBuildings').checked) promises.push(fetchLayer('buildings').then(fc => addFC('buildings', fc)));
+  if ($('chkZoning').checked)    promises.push(fetchLayer('zoning').then(fc => addFC('zoning', fc)));
+  if ($('chkAssess').checked)    promises.push(fetchLayer('assess').then(fc => addFC('assess', fc)));
+  await Promise.all(promises);
+  setStatus('Loaded.');
+  if (st.lastLLM) { dimToIds(st.lastLLM.ids); } // re-apply last filter after reload
+}
+
+function addFC(name, fc) {
+  const layer = ensureLayer(name);
+  layer.addData(fc);
+}
+
+// ---- Natural-language filter ------------------------------------------------
+// Reset all buildings to normal style
+function resetDim() {
+  st.allBuildingLayers.forEach(l => l.setStyle({ fillOpacity: 0.6, opacity: 1.0 }));
+}
+
+// Dim all but the listed building IDs (string match on common id fields)
+function dimToIds(keepIds) {
+  if (!keepIds || keepIds.length === 0) { resetDim(); return; }
+  const keep = new Set(keepIds.map(String));
+  st.allBuildingLayers.forEach(l => {
+    const id = String(l.feature?.properties?.struct_id ?? l.feature?.properties?.id ?? '');
+    if (keep.has(id)) l.setStyle({ fillOpacity: 0.75, opacity: 1.0 });
+    else l.setStyle({ fillOpacity: 0.1, opacity: 0.25 });
+  });
+}
+
+// Call the backend /api/llm_filter with the current bbox + free text
+async function applyLLM() {
+  const text = $('txtLLM').value.trim();
+  if (!text) return;
+  const bbox = currentBbox();
+  const r = await fetch(`${backend()}/api/llm_filter`, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ text, layer: 'buildings', bbox })
+  });
+  const out = await r.json();
+  if (!r.ok) { setStatus('Filter error: ' + (out.error || r.status)); return; }
+  st.lastLLM = out;
+  dimToIds(out.ids || []);
+  setStatus(`Matched ${out.count || 0} buildings.`);
+}
+
+$('btnApply').onclick = applyLLM;
+$('btnReset').onclick = () => { st.lastLLM = null; resetDim(); setStatus('Filter cleared.'); };
+
+// ---- Project save/load ------------------------------------------------------
+async function saveProject() {
+  const name = ($('projName').value || '').trim() || `Project ${new Date().toLocaleString()}`;
+  const payload = {
+    center: map.getCenter(),
+    zoom: map.getZoom(),
+    layers: {
+      buildings: $('chkBuildings').checked,
+      zoning: $('chkZoning').checked,
+      assess: $('chkAssess').checked
+    },
+    llm: st.lastLLM || null
+  };
+  const r = await fetch(`${backend()}/api/save_project`, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name, payload })
+  });
+  const out = await r.json();
+  if (!r.ok) { alert('Save failed: ' + (out.error || r.status)); return; }
+  setStatus('Saved.');
+  listProjects();
+}
+
+async function listProjects() {
+  const r = await fetch(`${backend()}/api/list_projects`);
+  const arr = await r.json();
+  const box = $('loadList');
+  box.innerHTML = '';
+  arr.forEach(p => {
+    const a = document.createElement('a');
+    a.href = '#'; a.textContent = `${p.name} (${new Date(p.created_at).toLocaleString()})`;
+    a.onclick = async (e) => { e.preventDefault(); await loadProject(p.id); };
+    const div = document.createElement('div');
+    div.appendChild(a);
+    box.appendChild(div);
+  });
+}
+
+async function loadProject(id) {
+  const r = await fetch(`${backend()}/api/load_project?id=${encodeURIComponent(id)}`);
+  const out = await r.json();
+  if (!r.ok) { alert('Load failed: ' + (out.error || r.status)); return; }
+  const pl = out.payload || {};
+  if (pl.center) map.setView([pl.center.lat, pl.center.lng], pl.zoom || 16);
+  if (pl.layers) {
+    $('chkBuildings').checked = !!pl.layers.buildings;
+    $('chkZoning').checked    = !!pl.layers.zoning;
+    $('chkAssess').checked    = !!pl.layers.assess;
+  }
+  await reload();
+  if (pl.llm) { st.lastLLM = pl.llm; dimToIds(pl.llm.ids || []); }
+  setStatus('Project loaded.');
+}
+
+$('btnSave').onclick = saveProject;
+$('btnLoad').onclick = listProjects;
+
+// ---- 3D view launcher -------------------------------------------------------
+// Opens 3d.html in a new tab and passes bbox + backend via the fragment
+$('btnOpen3D').onclick = () => {
+  const b = currentBbox();
+  const u = new URL('3d.html', location.href);
+  u.hash = `north=${b.north}&south=${b.south}&west=${b.west}&east=${b.east}&backend=${encodeURIComponent(backend())}`;
+  window.open(u.toString(), '_blank');
+};
+
+// Wire up buttons/toggles
+$('btnReload').onclick = reload;
+$('btnClear').onclick = () => { clearLayers(); setStatus('Cleared.'); };
+$('chkBuildings').onchange = reload;
+$('chkZoning').onchange = reload;
+$('chkAssess').onchange = reload;
+
+// Auto‑reload when the map view changes
+map.on('moveend', reload);
+
+// Initial load
+reload();
+</script>
+</body>
+</html>
